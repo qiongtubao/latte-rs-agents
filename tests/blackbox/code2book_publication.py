@@ -19,6 +19,17 @@ import code2book_callback_chat as fixture
 
 class Editor(fixture.Writer):
     def reply(self, prompt):
+        if "你是逐项核对正文断言" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert set(packet)=={"source","sections","later","checks","question"}
+            assert 1<=len(packet["checks"])<=3 and "annotation" not in prompt and "_blocks" not in prompt
+            status=self.server.claim
+            quote=next(k for k,v in packet["sections"].items() if v["field"]=="example_result")
+            if status=="invented":
+                quote="这是伪造的一条引文。"
+                status="explained"
+            return {k:dict(label=status,reason="该示例给出了固定的返回数字。",citation=quote) for k in packet["checks"]}
         if "你是修订事实差异审核员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -194,6 +205,22 @@ def check(tmp, server):
         assert inventory["supplied"] and inventory["parsed"], inventory
         assert any(r["at"]=="a.c:1" and "return 64" in r["code"] and r.get("annotation") for r in inventory["rows"]),inventory
         assert api(url+"/review",req)==inventory
+        claims=dict(req,action="check_source_claims",model="deepseek-v4-flash",snapshot=inventory["claim_snapshot"])
+        server.claim="explained"
+        checked=api(url+"/review",claims)
+        assert all(r["claim"]["finding"]["label"]=="explained" for r in checked["rows"][:3])
+        assert "刷新" in api(url+"/review",claims,True)
+        claims.update(snapshot=checked["claim_snapshot"],fact=checked["rows"][0]["id"])
+        server.claim="invented"
+        assert "引文" in api(url+"/review",claims,True)
+        assert api(url+"/review",req)==checked
+        server.claim="deferred"
+        assert "后文" in api(url+"/review",claims,True)
+        server.claim="wrong"
+        regraded=api(url+"/review",claims)
+        assert regraded["rows"][0]["claim"]["disagreement"]
+        assert regraded["rows"][1:]==checked["rows"][1:]
+        assert api(url+"/review",req)==regraded
         def exam_token():
             def sha(value):
                 return hashlib.sha256(json.dumps(value,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
@@ -341,7 +368,7 @@ def check(tmp, server):
         page=cwd/"docs/books/book/chapters/ch/one.md"
         page.write_text(before+"unreviewed")
         stale=api(url+"/review",req)
-        assert stale["stale"] and not any("annotation" in r for r in stale["rows"])
+        assert stale["stale"] and "claim_snapshot" not in stale and not any("claim" in r or "annotation" in r for r in stale["rows"])
         assert states()[0]=="invalid"
         page.write_text(before)
         first = before.split("<!-- latte:block introduction -->\n")[1].split("\n")[0]

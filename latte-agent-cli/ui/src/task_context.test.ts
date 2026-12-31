@@ -281,8 +281,8 @@ it("源码事实按篇提取，区分旧稿补查和修订引用",async()=>{
   const audit={revision:"abc",rows:[{key:"changes",reason:"检查返回值",quotes:[{at:"a.c:3"}]}]};
   const article={reference:"b/c/A",key:"A",title:"入口",question:"返回什么？",after:[],suggestions:[],summary:{},teaching:{points:[],comprehension:{repair:{audit}}}};
   request.mockReset().mockResolvedValueOnce({book:"b",revision:"abc",planning:[],articles:[article]})
-    .mockResolvedValueOnce({revision:"abc",parsed:true,omitted:0,supplied:false,
-      rows:[{kind:"返回",at:"a.c:3",code:"return 64;",note:"常量返回",annotation:"结果固定"}]});
+    .mockResolvedValueOnce({revision:"abc",parsed:true,omitted:0,supplied:false,claim_snapshot:"s1",
+      rows:[{id:"f",kind:"返回",at:"a.c:3",code:"return 64;",note:"常量返回",annotation:"结果固定"}]});
   showTaskContext(root,[root],vi.fn());
   const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
   const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
@@ -294,4 +294,17 @@ it("源码事实按篇提取，区分旧稿补查和修订引用",async()=>{
   expect(dialog.textContent).toContain("按当前目录补查");
   expect(dialog.textContent).toContain("修订审核引用 · 新增与改写 · 检查返回值");
   expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",{action:"source_inventory",revision:"abc"});
+  const claim={model:"reviewer",finding:{label:"wrong",field:"recap",quote:"函数总会返回零。",reason:"源码返回固定的六十四。"}};
+  request.mockResolvedValueOnce(["reviewer"]).mockResolvedValueOnce({revision:"abc",parsed:true,claim_snapshot:"s2",
+    rows:[{id:"f",kind:"返回",at:"a.c:3",code:"return 64;",note:"常量返回",claim}]});
+  btn("加载正文核验模型")!.click();
+  await vi.waitFor(()=>expect(btn("核验下一批")?.disabled).toBe(true));
+  const select=dialog.querySelector<HTMLSelectElement>('[aria-label="正文核验模型"]')!;
+  select.value="reviewer";select.dispatchEvent(new Event("change"));
+  btn("核验下一批")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("解释错误 · 返回"));
+  expect(dialog.textContent).toContain("小结 · 函数总会返回零。");
+  expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"check_source_claims",revision:"abc",snapshot:"s1",model:"reviewer"});
+
 });

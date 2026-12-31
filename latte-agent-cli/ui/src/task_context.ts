@@ -3,8 +3,10 @@ import type { TaskView } from "./api";
 import { getTransport } from "./transport";
 import "./task_context.css";
 
-type SourceInventory={revision:string;parsed:boolean;omitted:number;supplied?:boolean;stale?:boolean;
-  rows:{id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
+const claimLabels={explained:"已解释",missing:"遗漏",wrong:"解释错误",unsupported:"超出证据",deferred:"留到后文",unsure:"待判断"};
+type Claim={model:string;disagreement?:string;finding:{label:keyof typeof claimLabels;field:string;quote:string;reason:string}};
+type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omitted:number;supplied?:boolean;stale?:boolean;
+  rows:{claim?:Claim;id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
 type Comprehension={
@@ -146,14 +148,15 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   let teacher="",auditor="";
   let reading="", readingError="", selected="", models:string[]|undefined;
   const inventories=new Map<string,SourceInventory>();
-  async function sourceFacts(a:Article){
+  let claimModel="";
+  async function sourceFacts(a:Article,check?:{snapshot:string;fact?:string}){
     if(reading||!book)return;
     const revision=book.revision;
     reading=a.key;readingError="";draw();
     try{
       const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
       const data=await getTransport().request<SourceInventory>("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
-        {action:"source_inventory",revision});
+        check?{action:"check_source_claims",revision,model:claimModel,...check}:{action:"source_inventory",revision});
       if(book.revision===data.revision)inventories.set(a.reference,data);
       else readingError="目录版本变化，请重新打开。";
     }catch(e){readingError=String(e)}
@@ -268,6 +271,15 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } else if(active==="源码事实清单"){
       list.append(text("按篇读取目录锁定的源码。语句只说明执行到这里会发生什么。注释和修订引用可供核对，不能证明整篇正确。"));
       if(readingError)list.append(text(readingError));
+      if(models?.length){
+        const select=element("select");
+        select.setAttribute("aria-label","正文核验模型");
+        select.add(new Option("选择正文核验模型",""));
+        for(const m of models)select.add(new Option(m,m));
+        select.value=claimModel;select.disabled=!!reading;
+        select.onchange=()=>{claimModel=select.value;draw()};
+        list.append(select,text("每批最多核验三项。只看正文、术语和已登记的后续问题，未覆盖的细节可标为待判断。"));
+      }
       const names:Record<string,string>={changes:"新增与改写",omissions:"遗漏条件",premise:"新题前提",answer:"参考答案"};
       for(const a of lessons){
         const data=inventories.get(a.reference);
@@ -279,12 +291,41 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           nodes.push(text(data.revision.slice(0,12)+" · "+data.rows.length+" 项 · "+state));
           if(!data.parsed||!data.rows.length)nodes.push(text("只展示能定位的事实，未识别的语句需人工核对。"));
           if(data.omitted)nodes.push(text("另有 "+data.omitted+" 项超出清单长度限制。"));
+          const snapshot=data.claim_snapshot;
+          if(snapshot&&data.rows.length){
+            const checked=data.rows.filter(f=>f.claim);
+            const issues=checked.filter(f=>f.claim!.disagreement||!["explained","deferred"].includes(f.claim!.finding.label));
+            nodes.push(text("正文核验 "+checked.length+" / "+data.rows.length+" · 需核对 "+issues.length+" 项"));
+            if(!models?.length){
+              const loadModels=button("加载正文核验模型",()=>void askReader(a));
+              loadModels.disabled=!!reading;nodes.push(loadModels);
+            }else if(checked.length<data.rows.length){
+              const next=button("核验下一批",()=>void sourceFacts(a,{snapshot}));
+              next.disabled=!!reading||!claimModel;nodes.push(next);
+            }
+          }
           const audit=a.teaching?.comprehension?.repair?.audit;
           const fields:Record<string,string>={introduction:"开场",example_input:"示例输入",example_reason:"推演",example_result:"结果",explanation:"讲解",recap:"小结",self_check:"练习",answer:"答案"};
           for(const fact of data.rows){
             const detail=element("details");
             const matches=audit?.revision===data.revision?audit.rows.filter(r=>r.quotes.some(q=>q.at===fact.at)):[];
-            detail.append(element("summary",fact.kind+" · "+fact.at),element("code",fact.code),text(fact.note));
+            const claim=fact.claim;
+            const finding=claim?.finding;
+            detail.append(element("summary",(finding?(claim?.disagreement?"有分歧 · ":"")+claimLabels[finding.label]+" · ":"")+fact.kind+" · "+fact.at),element("code",fact.code),text(fact.note));
+            if(claim&&finding){
+              detail.open=!!claim.disagreement||!["explained","deferred"].includes(finding.label);
+              if(finding.quote){
+                const target=finding.label==="deferred"?lessons.find(x=>x.key===finding.field.split("#")[0]):undefined;
+                if(target)detail.append(text("后续承接"),link(target));
+                detail.append(text((target?"承接问题":fields[finding.field]||"术语解释")+" · "+finding.quote));
+              }
+              detail.append(text(claim.model+" · "+finding.reason));
+              if(claim.disagreement)detail.append(text("此前判断 · "+claim.disagreement));
+            }
+            if(snapshot&&models?.length){
+              const one=button(claim?"仅重评此项":"只核验此项",()=>void sourceFacts(a,{snapshot,fact:fact.id}));
+              one.disabled=!!reading||!claimModel;detail.append(one);
+            }
             if(fact.annotation)detail.append(text("发布稿行注释 · "+fact.annotation));
             for(const [field,words] of Object.entries(fact.mentions??{}))detail.append(text("同名标识符 · "+fields[field]+" · "+words.join("、")));
             for(const r of matches)detail.append(text("修订审核引用 · "+names[r.key]+" · "+r.reason));

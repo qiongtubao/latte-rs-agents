@@ -1,6 +1,7 @@
 //! A bounded list of observations from the pinned source. A source location
 //! is evidence of syntax, never a claim that the statement always runs.
 use super::*;
+pub(super) mod claims;
 use tree_sitter::Node;
 
 const LIMIT: usize = 24;
@@ -239,6 +240,16 @@ pub(super) fn view(
     revision: &str,
 ) -> Result<Value, String> {
     let _lock = publication::lock(cwd, id)?;
+    Ok(locked(cwd, id, ch, key, revision)?.0)
+}
+
+fn locked(
+    cwd: &Path,
+    id: &str,
+    ch: &str,
+    key: &str,
+    revision: &str,
+) -> Result<(Value, Option<claims::Context>), String> {
     let book = snapshot(cwd, id)?;
     if book.revision != revision {
         return Err("源码版本已变化，请刷新目录".into());
@@ -260,9 +271,10 @@ pub(super) fn view(
                 && (a["teaching"]["reading_snapshot"].is_string()
                     || a["teaching"]["blind_read"].is_object())
         });
-        if !current || reader::supplement::snapshot(cwd, id, ch, key, &raw).is_err() {
+        let verified = reader::supplement::snapshot(cwd, id, ch, key, &raw);
+        if !current || verified.is_err() {
             data["stale"] = json!(true);
-            return Ok(data);
+            return Ok((data, None));
         }
         let draft: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         data["supplied"] = json!(draft["_blocks"]["teaching"]["inventory_hash"] == digest);
@@ -276,8 +288,11 @@ pub(super) fn view(
                 }
             }
         }
+        let ctx = claims::Context::new(cwd, id, ch, key, &book, &draft, &data, &verified?.0)?;
+        ctx.attach(&mut data)?;
+        return Ok((data, Some(ctx)));
     }
-    Ok(data)
+    Ok((data, None))
 }
 
 #[cfg(test)]
