@@ -568,10 +568,16 @@ pub(in crate::code2book) async fn repair(
         if let Some(lead) = &plan.lead {
             let page = trial(&input.data, &plan, false)?.data;
             let full = lead.full();
-            let (opening, body) = tokio::try_join!(
+            let (mut opening, mut body) = tokio::try_join!(
                 pedagogy::run(resolver, model, &input.data, &plan),
                 pedagogy::section(resolver, model, &page["page"], "explanation", &full, false)
             )?;
+            let trials = plan.trials.as_ref().ok_or("缺少两题复测")?;
+            let judge = auditor.unwrap_or(teacher);
+            tokio::join!(
+                pedagogy::arbitration::run(resolver, judge, &mut opening, "introduction", &page["page"], trials),
+                pedagogy::arbitration::run(resolver, judge, &mut body, "explanation", &page["page"], trials)
+            );
             plan.pedagogy = Some(opening);
             if let Some(lead) = &mut plan.lead { lead.review = Some(body); }
         } else {
@@ -614,7 +620,9 @@ pub(in crate::code2book) async fn repair(
             }
         }
         if !issues.is_empty() {
-            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"lead":candidate.lead.as_ref().map(|l|&l.text),"clarify":candidate.lead.as_ref().and_then(|l|l.clarify.as_ref()),"issues":issues}));
+            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"body_before":candidate.lead.as_ref().map(|l|&l.before),"lead":candidate.lead.as_ref().map(|l|&l.text),"clarify":candidate.lead.as_ref().and_then(|l|l.clarify.as_ref()),"issues":issues,
+                "decisions":{"introduction":review.decision(),
+                    "explanation":candidate.lead.as_ref().and_then(|l|l.review.as_ref()).map(|r|r.decision())}}));
         }
     }
     if let Some(old) = fresh.previous.as_ref().filter(|r| r.repair.is_some()) {

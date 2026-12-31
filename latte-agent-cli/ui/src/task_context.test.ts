@@ -286,20 +286,31 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   btn("按目录主问题重写开场")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("下一处在哪？"));
   expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"align_opening",snapshot:"audited",teacher:"judge",model:"reader"});
-  request.mockResolvedValueOnce({saved:false,preview:"还会去哪里找？",lead:"先从最近的位置取。",clarify:{quote:"查那里",replacement:"查备用位置"},issues:[
+  request.mockResolvedValueOnce({saved:false,preview:"还会去哪里找？",lead:"先从最近的位置取。",body_before:"先找原位置。查那里。",
+    decisions:{introduction:{arbitration:{model:"judge",rulings:{"还会去哪里找":{level:"answered",reason:"后文已解答。",field:"explanation",evidence:"后面会再查备用位置",retell:"下一次查备用位置"}}}},
+      explanation:{arbitration_error:"缺少有效引文"}},clarify:{quote:"查那里",replacement:"查备用位置"},issues:[
     {field:"explanation",kind:"clarity",quote:"最近的位置",reason:"缺少具体对象。",question:"哪一个位置？"}]});
   btn("协同修订开场和讲解")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("讲解试加 · 先从最近的位置取。"));
   expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"pair_opening",snapshot:"audited"});
   expect(dialog.textContent).toContain("讲解 · 术语与动作");
   expect(dialog.textContent).toContain("试改 · 查备用位置");
+  expect(dialog.textContent).toContain("正文已解答 · 还会去哪里找");
+  expect(dialog.textContent).toContain("读者复述 · 下一次查备用位置");
+  expect(dialog.textContent).toContain("讲解复核未完成，保留原意见");
+  const picker=Array.from(dialog.querySelectorAll("select")).find(s=>s.value==="查那里")!;
+  picker.value="先找原位置。";
+  picker.dispatchEvent(new Event("change"));
+  const sentence=Array.from(dialog.querySelectorAll("textarea")).find(t=>t.value==="先找原位置。")!;
+  sentence.value="先查看当前桶。";
+  sentence.dispatchEvent(new Event("input"));
   const leadBox=Array.from(dialog.querySelectorAll("textarea")).find(t=>t.value==="先从最近的位置取。")!;
   leadBox.value="先查当前线程的缓存。";
   leadBox.dispatchEvent(new Event("input"));
   request.mockRejectedValueOnce(new Error("模拟依据不足"));
   btn("复测这两段试改")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("模拟依据不足"));
-  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"pair_opening",draft:{lead:leadBox.value,opening:"还会去哪里找？"}});
+  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"pair_opening",draft:{lead:leadBox.value,opening:"还会去哪里找？",clarify:{quote:"先找原位置。",replacement:sentence.value}}});
   expect(Array.from(dialog.querySelectorAll("textarea")).some(t=>t.value===leadBox.value)).toBe(true);
   expect(dialog.querySelector("textarea")!.value).toBe(edit.replacement);
   const pedagogy={model:"reader",answers:[{question:"没找到后还会再查吗？",
@@ -509,4 +520,28 @@ it.each(["omissions","answer","unsure"])("仅正文技术冲突可自动复核 �
     expect(btn("修正技术冲突")?.disabled).toBe(true);
   }else expect(btn("修正技术冲突")).toBeUndefined();
   dialog.remove();
+});
+
+it("协同修订保留初审意见，证据充分的设问可转人工确认",async()=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const learner={retell:"入口交回处理结果。",response:"会返回结果。",stuck:""};
+  const trial={status:"pass",rows:[],learner,teacher:"judge",novice:"reader",exercise:"返回什么？"};
+  const clarity={quote:"把谁的结果交回",label:"revise",reason:"可能需要明确接收者。",fix:"究竟交回谁的结果？"};
+  const focus={quote:"入口",label:"pass",reason:"符合主问题。",fix:""};
+  const ruling={level:"answered",field:"explanation",reason:"正文已给出答案。",evidence:"入口交回处理结果。",retell:learner.retell};
+  const repair={field:"introduction",item:"T1",before:"请求如何传递？",edit:{replacement:"入口把谁的结果交回程序？",question:"哪一步返回？",answer:"最后一步。"},
+    trials:[trial,trial],audit:{passed:true,rows:[],model:"judge",revision:"abc"},lead:{before:"讲解。",text:"入口负责转交。",review:{model:"reader"}},
+    pedagogy:{model:"reader",checks:{clarity,focus},arbitration:{model:"judge",rulings:{[clarity.quote]:ruling}}}};
+  const article={reference:"b/c/A",key:"A",title:"入口",question:"返回什么？",after:[],suggestions:[],summary:{},
+    teaching:{points:[],comprehension:{snapshot:"tested",terms:0,result:{...trial,question:"返回什么？"},repair}}};
+  request.mockReset().mockResolvedValueOnce({book:"b",revision:"abc",planning:[],articles:[article]});
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
+  await vi.waitFor(()=>expect(btn("理解验收")).toBeTruthy());
+  btn("理解验收")!.click();
+  expect(dialog.textContent).toContain("正文已解答 · 把谁的结果交回");
+  expect(dialog.textContent).toContain(clarity.reason);
+  expect(btn("人工确认并转入修订稿")?.disabled).toBe(false);
 });
