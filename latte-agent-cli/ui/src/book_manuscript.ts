@@ -92,6 +92,8 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
       spared=(data.comparison?.exempt??[]).filter(key=>!(key in data.impact));
       if(data.comparison){
         verdict.append(element("h4","知识点依赖"));
+        if(data.comparison.retry_reason) verdict.append(element("p","首次"+data.comparison.retry_reason+"，已自动重试一次。"));
+        if(data.comparison.diagnostic) verdict.append(element("p",data.comparison.diagnostic+"，后文保留复审。"));
         if(spared.length) verdict.append(element("p","以下后文拟保留验收，请核对引文 · "+spared.join("、")));
         for(const [name,point] of Object.entries(data.comparison.points)){
           const details=pointDetails(name,point);

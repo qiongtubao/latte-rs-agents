@@ -150,7 +150,7 @@ it("保存、技术复审与确认发布相互独立，改动使复审结果过�
   const pass={token:"proof",local:false,comparison,changes:[{field:"introduction",before:"旧开头",after:"新开头"}],impact:{next:["one"]},verdict:{label:"clear",line:"L1",quote:"return 64;",reason:"源码匹配"}};
   const request=vi.spyOn(getTransport(),"request").mockResolvedValueOnce({original:DOC,revision})
     .mockResolvedValueOnce(["reviewer"]).mockResolvedValueOnce(pass)
-    .mockResolvedValueOnce({...pass,token:"new"}).mockResolvedValueOnce({published:true,pending:{next:["one"]},memory:"",edition:""});
+    .mockResolvedValueOnce({...pass,comparison:{...comparison,exempt:[],retry_reason:"语义审核返回的 JSON 无效",diagnostic:"语义审核超时"},token:"new"}).mockResolvedValueOnce({published:true,pending:{next:["one"]},memory:"",edition:""});
   vi.stubGlobal("confirm",()=>true);
   try{
     await openDocViewer("docs/books/demo/chapters/ch-1/lesson-1.md");
@@ -173,6 +173,8 @@ it("保存、技术复审与确认发布相互独立，改动使复审结果过�
     expect(btn("确认发布").disabled).toBe(true);
     btn("技术复审").click();
     await flush();
+    expect(box.textContent).toContain("首次语义审核返回的 JSON 无效，已自动重试一次。");
+    expect(box.textContent).toContain("语义审核超时，后文保留复审。");
     btn("确认发布").click();
     await flush();
     expect(request).toHaveBeenLastCalledWith("POST","/api/books/demo/manuscript/ch-1/lesson-1/review",

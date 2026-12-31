@@ -472,7 +472,7 @@ async fn run_editor(
     id: &str,
     evidence: &Value,
     comparison: bool,
-) -> Result<Value, String> {
+) -> Result<String, String> {
     let model = resolver
         .resolve_id_or_name(id)
         .map_err(|_| "请指定可用的技术复审模型")?;
@@ -500,15 +500,54 @@ async fn run_editor(
         agent.chat(&messages, None, WaitPolicy::NoWait),
     )
     .await
-    .map_err(|_| "技术复审超时，稿件已保留")?
-    .map_err(|_| "技术复审不可用，未发布")?;
-    decode(&completion.content)
+    .map_err(|_| if comparison { "语义审核超时" } else { "技术复审超时，稿件已保留" })?
+    .map_err(|_| if comparison { "语义审核模型调用失败" } else { "技术复审不可用，未发布" })?;
+    Ok(completion.content)
 }
 
-pub(super) async fn compare_points(resolver:&ModelResolver,id:&str,packet:&Value)->Value{
-    if packet.is_null(){return Value::Null}
-    let response=run_editor(resolver,id,packet,true).await.unwrap_or(Value::Null);
-    knowledge::evaluate(packet,&response)
+fn comparison_output(raw: &str) -> Result<Value, &'static str> {
+    let v: Value = decode(raw).map_err(|_| "语义审核返回的 JSON 无效")?;
+    if !v["points"].is_object() {
+        return Err("语义审核未返回 points 对象");
+    }
+    Ok(v)
+}
+
+pub(super) async fn compare_points(resolver: &ModelResolver, id: &str, packet: &Value) -> Value {
+    if packet.is_null() {
+        return Value::Null;
+    }
+    // Retry only unusable envelopes. Never ask again for a different opinion,
+    // or discard a partial judgment. Both attempts share one deadline.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(48);
+    let mut request = knowledge::request(packet);
+    let mut first = None;
+    let result = loop {
+        let call = run_editor(resolver, id, &request, true);
+        let raw = match tokio::time::timeout_at(deadline, call).await {
+            Err(_) => break Err("语义审核超时".to_owned()),
+            Ok(Err(message)) => break Err(message),
+            Ok(Ok(raw)) => raw,
+        };
+        match comparison_output(&raw) {
+            Ok(v) => break Ok(v),
+            Err(problem) if first.is_none() => {
+                first = Some(problem);
+                request["retry"] = json!(format!(
+                    "{problem}。按 response_shape 返回单个 JSON 对象，键和值用双引号，理由简短，不要代码围栏或附加文字。"
+                ));
+            }
+            Err(problem) => break Err(problem.to_owned()),
+        }
+    };
+    let mut report = knowledge::evaluate(packet, result.as_ref().unwrap_or(&Value::Null));
+    if let Some(message) = first {
+        report["retry_reason"] = json!(message);
+    }
+    if let Err(message) = result {
+        report["diagnostic"] = json!(message);
+    }
+    report
 }
 
 pub(super) async fn technical_review(
@@ -516,7 +555,7 @@ pub(super) async fn technical_review(
     id: &str,
     evidence: &Value,
 ) -> Result<Value, String> {
-    let v=run_editor(resolver,id,evidence,false).await?;
+    let v = decode(&run_editor(resolver, id, evidence, false).await?)?;
     resolve_technical(evidence,&v)
 }
 

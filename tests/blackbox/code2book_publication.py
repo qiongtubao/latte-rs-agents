@@ -23,9 +23,13 @@ class Editor(fixture.Writer):
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
             if "two" in packet["readers"]:
                 assert packet["handoff"]["two"]=="one#claim"
+            if getattr(self.server,"malformed",False) or (
+                    getattr(self.server,"recover",False) and "retry" not in packet):
+                return {"unexpected":"missing points"}
             result={}
             for name,point in packet["points"].items():
-                links={k:dict(relation="uses",quote=body["recap"],reason="后文也解释返回值。")
+                assert set(packet["response_shape"]["points"][name]["links"])==set(packet["readers"])
+                links={k:dict(relation="uses",reference="recap",reason="后文也解释返回值。")
                        for k,body in packet["readers"].items()}
                 if getattr(self.server,"selective",False) and "two" in links:
                     links["two"].update(relation="independent",reason="本篇只依赖原函数返回值，不涉及有无入参。")
@@ -183,7 +187,17 @@ def check(tmp, server):
         polished=fixture.NEW_OPENING.replace("拿到","得到")
         edit["markdown"]=edit["markdown"].replace(fixture.NEW_OPENING,polished)
         edit=api(url,edit)["revision"]
+        server.malformed=True
+        failed=review("one",edit)
+        assert failed["comparison"]["diagnostic"]=="语义审核未返回 points 对象"
+        assert not failed["comparison"]["exempt"] and set(failed["impact"])=={"two","three"}
+        assert failed["comparison"]["retry_reason"]==failed["comparison"]["diagnostic"]
+        server.malformed=False
+        server.recover=True
         report=review("one",edit)
+        server.recover=False
+        assert report["comparison"]["retry_reason"]=="语义审核未返回 points 对象"
+        assert "diagnostic" not in report["comparison"]
         assert not report["local"] and not report["impact"],report
         assert report["comparison"]["points"]["introduction.1"]["kind"]=="equivalent",report
         assert "two" in report["comparison"]["exempt"]

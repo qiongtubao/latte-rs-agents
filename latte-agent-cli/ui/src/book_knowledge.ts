@@ -4,7 +4,7 @@ export type KnowledgePoint={
   reason:string;
   links:Record<string,{relation:"uses"|"independent"|"unsure";quote:string;reason:string}>;
 };
-export type Comparison={points:Record<string,KnowledgePoint>;exempt:string[]};
+export type Comparison={retry_reason?:string;diagnostic?:string;points:Record<string,KnowledgePoint>;exempt:string[]};
 
 const kinds={changed:"结论变化",equivalent:"仅改措辞",unsure:"语义待确认"};
 const relations={uses:"使用该知识点",independent:"未使用该知识点",unsure:"依赖待确认"};
