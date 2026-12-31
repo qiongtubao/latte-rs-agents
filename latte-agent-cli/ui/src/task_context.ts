@@ -24,13 +24,14 @@ function combineExplanation(before:string,first?:Clarification,second?:Clarifica
   }
   return body+before.slice(cursor);
 }
+type Blueprint={goal:string;scene:string;reader:string;misconception:string;questions:string[];later:string;earlier?:{key:string;recap:string}[]};
 type LessonEdit={replacement:string;question:string;answer:string};
 type Iteration={quote?:string;replacement?:string;proof?:{quote:string};reviewer?:string;basis?:string;previous?:{question:string;answer:{quote:string}}[];route:"aligned"|"plain"|"technical"|"teaching"|"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
 type Ruling={level:"answered"|"wording"|"block"|"unsure";reason:string;field:string;evidence:string;retell:string};
 type Decision={arbitration?:{model:string;rulings:Record<string,Ruling>};arbitration_error?:string};
 type PassageFinding={label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string};
 type Comprehension={
-  repair?:{lead?:{text:string;before:string;clarify?:Clarification;companion?:Clarification;review?:Decision&{model:string}};can_rephrase?:boolean;opening_late?:boolean;iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
+  repair?:{lead?:{blueprint?:Blueprint;text:string;before:string;clarify?:Clarification;companion?:Clarification;review?:Decision&{model:string}};can_rephrase?:boolean;opening_late?:boolean;iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     pedagogy?:Decision&{model:string;answers?:{question:string;answer:Omit<PassageFinding,"fix">&{field:string}}[];checks:{clarity:PassageFinding;focus:PassageFinding;additional?:PassageFinding[];optional_branches?:string[]}};
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{basis?:{kind:"removed"|"exclusive"|"premise";quote:string};key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
@@ -292,17 +293,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     finally{reading="";if(dialog.open)draw()}
   }
   type PairDraft={opening:string;lead:string;clarify?:Clarification;companion?:Clarification};
-  type TeachingPreview={body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;companion?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
+  type TeachingPreview={blueprint?:Blueprint;body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;companion?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
   const teachingPreviews=new Map<string,TeachingPreview>();
   const technicalErrors=new Map<string,string>();
-  async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;auditor?:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit|PairDraft|{acknowledge_pedagogy:true}}){
+  async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;auditor?:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit|PairDraft|{opening:string;explanation:string}|{acknowledge_pedagogy:true}}){
     const exam=a.teaching!.comprehension!;
     if(reading)return;
     if(!models?.length&&repair?.step!=="confirm"){await askReader(a);return}
     if(exam.repair&&(!repair||repair.step==="suggest"||repair.step==="source")&&!window.confirm("此操作会替换当前局部方案和复测记录。继续吗？"))return;
     if(repair?.step==="confirm"&&!window.confirm("已核对原段、修订、两道题和作答，确认转入人工修订稿？仍需技术复审和发布确认。"))return;
     technicalErrors.delete(exam.snapshot!);
-    if(repair?.step!=="pair_opening"||!repair.draft)teachingPreviews.delete(exam.snapshot!);
+    if(!repair?.draft||!["pair_opening","rewrite_explanation"].includes(repair.step))teachingPreviews.delete(exam.snapshot!);
     reading=a.key;
     readingError="";
     draw();
@@ -310,7 +311,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
       const result=await getTransport().request<TeachingPreview|{saved:true}>("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
         {action:repair?"repair_comprehension":"check_comprehension",snapshot:exam.snapshot,model:selected,teacher:repair?.step==="source"?claimModel:repair?.step==="audit"?auditor||teacher||selected:teacher||selected,...repair,...(regrade?{regrade:true}:{})});
-      if((repair?.step==="resolve_teaching"||repair?.step==="rephrase_opening"||repair?.step==="align_opening"||repair?.step==="pair_opening")&&result?.saved===false){
+      if((repair?.step==="resolve_teaching"||repair?.step==="rephrase_opening"||repair?.step==="align_opening"||repair?.step==="pair_opening"||repair?.step==="rewrite_explanation")&&result?.saved===false){
         teachingPreviews.set(exam.snapshot!,result);
         return;
       }
@@ -319,7 +320,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       }
       if(dialog.open)await load();
     }catch(e){
-      if(repair?.step==="resolve_conflict"||(repair?.step==="resolve_teaching"||repair?.step==="rephrase_opening"||repair?.step==="align_opening"||repair?.step==="pair_opening"))technicalErrors.set(exam.snapshot!,String(e));
+      if(repair?.step==="resolve_conflict"||(repair?.step==="resolve_teaching"||repair?.step==="rephrase_opening"||repair?.step==="align_opening"||repair?.step==="pair_opening"||repair?.step==="rewrite_explanation"))technicalErrors.set(exam.snapshot!,String(e));
       else readingError=String(e);
     }
     finally{
@@ -624,6 +625,19 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             };
             const localFlag=findings.some((f,i)=>f.label!=="pass"&&!advisory(f,i));
             const flagged=localFlag||!!report?.answers?.some(c=>c.answer.label!=="pass");
+            const showBlueprint=(plan:Blueprint)=>{
+              const box=element("details");
+              const questions=element("ol");
+              for(const question of plan.questions)questions.append(element("li",question));
+              box.append(element("summary","教学设计与问题链 · "+plan.questions.length+" 步"),
+                text("主问题 · "+plan.goal),text("示例起点 · "+plan.scene),text(plan.reader),
+                text("容易误解 · "+plan.misconception),questions,text("后续再讲 · "+plan.later));
+              if(!plan.earlier?.length)box.append(text("本次没有引用前文小结。"));
+              for(const item of plan.earlier??[])box.append(text("前文 · "+item.key+" · "+item.recap));
+              nodes.push(box);
+            };
+            const whole=button(reading===a.key?"正在复核…":"按教学设计重写整段",
+              ()=>void testUnderstanding(a,false,{step:"rewrite_explanation",auditor:auditor||teacher||selected}));
             const pair=button(reading===a.key?"正在复核…":"协同修订开场和讲解",
               ()=>void testUnderstanding(a,false,{step:"pair_opening",auditor:auditor||teacher||selected}));
             const align=button(reading===a.key?"正在复核…":"按目录主问题重写开场",
@@ -649,7 +663,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               improve.disabled=!!reading||dirty||!selected||plan!.existing;
               review.disabled=!!reading||dirty||!passed||!!plan!.warning||!(auditor||teacher||selected);
               check.disabled=!!reading||dirty||!selected;
-              pair.disabled=align.disabled=plain.disabled=teach.disabled=!!reading||dirty||!selected||!!plan!.warning;
+              whole.disabled=pair.disabled=align.disabled=plain.disabled=teach.disabled=!!reading||dirty||!selected||!!plan!.warning;
               confirm.disabled=!!(flagged&&!acknowledge.checked)||!!reading||dirty||!passed||!!plan!.warning||plan!.existing||!audit?.passed;
               hint.textContent=plan!.staged?"已转入人工修订稿，请在修订页技术复审后确认发布。":plan!.existing?"已有人工稿，请手动合并。":dirty?"内容已修改，需重新复测。":plan!.warning?plan!.warning:!passed?(blockers?.join("　")||"原题和新题均通过后方可确认。"):!audit?"两题已通过，请加载模型并审核技术事实差异。":!audit.passed?"技术事实存在冲突或证据不足，请核对源码。":flagged&&!acknowledge.checked?"教学试读有待核对项，请修改后复测或人工核对意见。":"两题和技术审核通过，请核对源码、新题与作答后确认。";
             }
@@ -688,6 +702,11 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               if(claim.disagreement)nodes.push(text("此前判断 · "+claim.disagreement));
             }
             if(plan.lead){
+              if(plan.lead.blueprint){
+                showBlueprint(plan.lead.blueprint);
+                nodes.push(text("原讲解 · "+plan.lead.before),text("整段重写 · "+plan.lead.text),
+                  text("开场和讲解一起转入人工稿，转入后可继续编辑。"));
+              }else{
               const {text:lead,before,clarify,companion}=plan.lead;
               const body=combineExplanation(before,clarify,companion);
               nodes.push(element("strong","协同修订 · 开场和讲解"),text("讲解新增 · "+lead));
@@ -695,6 +714,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               nodes.push(
                 text(body===null?"讲解原句无法定位，请重新加载":"完整讲解 · "+lead+body),text("讲解试读 · "+plan.lead.review?.model+" · 已通过"),
                 text("两段一起转入人工稿，转入后可继续编辑。"));
+            }
             }
             nodes.push(text("原段 · "+plan.before));
             for(const [key,name] of [["replacement","修订后"],["question","迁移新题"],["answer","新题参考答案"]] as const){
@@ -754,6 +774,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               }
             }
             if(plan.can_rephrase&&!plan.existing&&models?.length&&passed&&audit?.passed){
+              nodes.push(whole,text("重新组织开场和整段讲解。保留示例、练习和小结，通过技术复审、两题复测与试读后才替换候选。"));
               nodes.push(pair,text("按目录主问题重写开场，在讲解前补充角色说明，必要时一起澄清原讲解中最多两处关联歧义。两段共同复审、复测，分别试读，全部通过才替换候选。"));
               nodes.push(align,text("开场偏题时，改问目录主问题。另行核对正文能否回答原开场，保留原题和新题。"));
               nodes.push(plain,text("保留原开场的意思，用动作替代代码名。核对原意和正文依据，再做技术复审、两题复测和独立试读。全部通过才替换候选，仍需人工确认。"));
@@ -763,7 +784,10 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               nodes.push(element("strong","试读仍有疑问，未替换候选"),text("本次试改 · "+preview.preview));
               showDecision("开场",preview.decisions?.introduction);
               showDecision("讲解",preview.decisions?.explanation);
-              if(preview.lead)nodes.push(text("讲解试加 · "+preview.lead));
+              if(preview.blueprint){
+                showBlueprint(preview.blueprint);
+                nodes.push(text("原讲解 · "+preview.body_before),text("整段试改 · "+preview.lead));
+              }else if(preview.lead)nodes.push(text("讲解试加 · "+preview.lead));
               for(const change of [preview.clarify,preview.companion]){
                 if(change)nodes.push(text("原句 · "+change.quote),text("试改 · "+change.replacement));
               }
@@ -790,6 +814,12 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                   update();
                 };
                 input("试改开场",edited.opening,v=>edited.opening=v);
+                if(preview.blueprint){
+                  input("试改完整讲解",edited.lead,v=>edited.lead=v);
+                  retryPair=button("复测整段试改",()=>void testUnderstanding(a,false,{
+                    step:"rewrite_explanation",draft:{opening:edited.opening,explanation:edited.lead},auditor:auditor||teacher||selected}));
+                  nodes.push(retryPair);
+                }else{
                 input("试改讲解引入",edited.lead,v=>{edited.lead=v;refreshPair()});
                 nodes.push(text("可同时澄清两处。请从同一段原文选择不重叠的短语或句子，保留其余内容。"));
                 for(const key of ["clarify","companion"] as const){
@@ -832,6 +862,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                 retryPair=button("复测这两段试改",()=>void testUnderstanding(a,false,
                   {step:"pair_opening",draft:edited,auditor:auditor||teacher||selected}));
                 nodes.push(combined,retryPair);refreshPair();
+                }
               }
             }
             if(!plan.lead&&passed&&!plan.existing&&models?.length)nodes.push(review);

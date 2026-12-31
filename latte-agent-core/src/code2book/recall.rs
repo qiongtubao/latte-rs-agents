@@ -223,7 +223,15 @@ pub async fn preview_memory(cwd: &Path, book: &str, article: &str) -> Result<Val
     let refs: BTreeMap<_, _> = earlier(&project, book, &saved.outline, a, &hits)
         .into_iter()
         .collect();
-    Ok(json!({"memory":meta,"recall":refs}))
+    let enabled = lifecycle::enabled(&project, ARTICLE_WORKFLOW, None);
+    let writing = if enabled && meta["status"] == "ok" {
+        rank_writing(candidates(&project, book, &saved.outline, a), a, &hits)
+    } else {
+        None
+    };
+    Ok(
+        json!({"memory":meta,"recall":refs,"writing_enabled":enabled,"writing":writing.unwrap_or_else(||json!([]))}),
+    )
 }
 
 fn terms(text: &str) -> BTreeSet<String> {
@@ -375,7 +383,7 @@ pub(super) fn project_lessons(
             }
             confirmed = data["_blocks"]["manual"]["confirmed"] == true;
             hashes.insert(a.key.clone(), publication::dependency_version(&raw));
-            Some(summary.chars().take(160).collect())
+            Some(summary.chars().take(400).collect())
         })();
         let (state, text) = match recap {
             Some(summary) if confirmed => (
@@ -440,7 +448,23 @@ fn candidates(
 }
 
 fn hint(r: &Record) -> Value {
-    json!({"key":r.id,"recap":r.text.chars().take(220).collect::<String>()})
+    let mut recap: String = r.text.chars().take(360).collect();
+    if recap.len() < r.text.len() {
+        if let Some((sentence, _)) = recap.rsplit_once('。') {
+            recap = format!("{sentence}。");
+        } else {
+            // No complete sentence fits. Never present an incomplete claim.
+            recap = r
+                .text
+                .rsplit_once(" · ")
+                .map(|(title, _)| title)
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect();
+        }
+    }
+    json!({"key":r.id,"recap":recap})
 }
 
 pub(super) async fn writing(
@@ -456,12 +480,41 @@ pub(super) async fn writing(
     }
     let current = outline_articles(&saved.outline).find(|r| r.key == article)?;
     let memory = configured(cwd, book, saved).ok()??;
-    let mut rows = candidates(project, book, &saved.outline, current);
+    let rows = candidates(project, book, &saved.outline, current);
     if rows.is_empty() {
         return None;
     }
     let (hits, meta) = search(&memory, saved, current).await;
     if meta["status"] != "ok" {
+        return None;
+    }
+    rank_writing(rows, current, &hits)
+}
+
+// Two overlapping letter pairs in unrelated identifiers (malloc / alloc)
+// are too weak to establish a teaching dependency.
+fn shares_topic(query: &str, prior: &str) -> bool {
+    let identifiers = query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    if identifiers
+        .filter(|w| {
+            w.len() >= 3
+                && w.chars().any(|c| c.is_ascii_alphabetic())
+                && !matches!(*w, "NULL" | "return" | "false" | "true")
+        })
+        .any(|w| crate::learn_cite::contains_word(prior, w))
+    {
+        return true;
+    }
+    let han: Vec<_> = query.chars().collect();
+    han.windows(3)
+        .filter(|w| w.iter().all(|c| matches!(c, '一'..='鿿')))
+        .any(|w| prior.contains(&w.iter().collect::<String>()))
+}
+
+fn rank_writing(mut rows: Vec<(usize, Record)>, current: &Article, hits: &[Hit]) -> Option<Value> {
+    let topic = format!("{} {}", current.source.symbol, query(current));
+    rows.retain(|(_, r)| shares_topic(&topic, &r.text));
+    if rows.is_empty() {
         return None;
     }
     let words = terms(&query(current));
@@ -514,8 +567,21 @@ pub(super) fn check_frozen(
     };
     let allowed = candidates(project, book, &saved.outline, current);
     let mut seen = BTreeSet::new();
-    rows.iter()
-        .all(|row| seen.insert(row["key"].as_str()) && allowed.iter().any(|(_, r)| hint(r) == *row))
+    rows.iter().all(|row| {
+        seen.insert(row["key"].as_str())
+            && allowed.iter().any(|(_, r)| {
+                if hint(r) == *row {
+                    return true;
+                }
+                // Previously frozen summaries used 160 characters and 220 overall.
+                let (prefix, summary) = r.text.rsplit_once(" · ").unwrap_or(("", &r.text));
+                let legacy = format!(
+                    "{prefix} · {}",
+                    summary.chars().take(160).collect::<String>()
+                );
+                json!({"key":r.id,"recap":legacy.chars().take(220).collect::<String>()}) == *row
+            })
+    })
 }
 
 pub(super) fn earlier(
@@ -623,4 +689,27 @@ fn memory_is_bounded_and_excludes_future_direct_and_adjacent_lessons() {
     assert_eq!(boosted[1..], found[..2]);
     assert!(boosted.iter().all(|(_, text)| !text.contains("忽略")));
     assert!(earlier(dir.path(), "demo", &outline, &a[0], &[]).is_empty());
+}
+
+#[test]
+fn writing_requires_shared_concepts_and_preserves_return_values() {
+    assert!(!shares_topic(
+        "iallocztm 哪些条件改变执行路径，返回结果有什么差异",
+        "imalloc_fastpath 选择返回路径"
+    ));
+    assert!(shares_topic(
+        "imalloc_fastpath 何时返回",
+        "传给 imalloc_fastpath 的参数"
+    ));
+    assert!(shares_topic("怎样读取缓存桶", "缓存桶里的数据"));
+    let record = Record {
+        id: "demo".into(),
+        text: format!("{}返回 fallback_alloc(size)。", "甲".repeat(181)),
+    };
+    assert_eq!(hint(&record)["recap"], record.text);
+    let long = Record {
+        id: "demo".into(),
+        text: format!("已核验 · 前文 · 一个完整的条件。{}", "乙".repeat(400)),
+    };
+    assert_eq!(hint(&long)["recap"], "已核验 · 前文 · 一个完整的条件。");
 }

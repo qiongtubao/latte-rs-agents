@@ -175,6 +175,19 @@ impl Batch {
         if self.reviewing_sections() || self.triage.is_some() || self.notes_only() {
             return prompt;
         }
-        format!("{}\n{prompt}", crate::code2book::author::STYLE)
+        use crate::code2book::author;
+        // Don't expose later steps to a scoped writer, or pass memory to reviewers.
+        if self.composing() && self.section().is_none() {
+            let plan = self.teaching_plan.as_ref();
+            let goal = plan.and_then(|p| p.pointer("/opening/question"))
+                .and_then(Value::as_str).unwrap_or(&self.material.question);
+            let blueprint = author::Blueprint::new(
+                goal, &self.example.as_ref().unwrap().example_input,
+                self.material.callback_routes.is_some(),
+                plan.and_then(|p| p.pointer("/scope/checks")), self.reading_memory.clone(),
+            );
+            return format!("{}\n{}\n{}\n{prompt}", author::STYLE, author::GUIDE, json!(blueprint));
+        }
+        format!("{}\n{prompt}", author::STYLE)
     }
 }

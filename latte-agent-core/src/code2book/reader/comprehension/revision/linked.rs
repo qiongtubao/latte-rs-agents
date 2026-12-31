@@ -1,5 +1,5 @@
 //! An opening and its introductory explanation travel as one candidate.
-//! Limit the body diff to a lead and two independently anchored clarifications.
+//! Only the explicit whole-paragraph editor may replace the complete explanation.
 use super::*;
 
 #[derive(Serialize, Deserialize)]
@@ -12,6 +12,8 @@ pub(super) struct Clarification {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Lead {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) blueprint: Option<crate::code2book::author::Blueprint>,
     pub(super) before: String,
     pub(super) text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24,6 +26,9 @@ pub(super) struct Lead {
 
 impl Lead {
     fn body(&self) -> Result<String, String> {
+        if self.blueprint.is_some() {
+            return Ok(String::new());
+        }
         // Both anchors refer to the unmodified snapshot, even if a replacement
         // contains the other quote or the editor submitted them out of order.
         let mut spans = Vec::new();
@@ -74,6 +79,21 @@ impl Lead {
             return Err("讲解原文已变化或缺失，请重新加载".into());
         }
         let s = &self.text;
+        if self.blueprint.is_some() {
+            if self.clarify.is_some()
+                || self.companion.is_some()
+                || !(20..=600).contains(&s.chars().count())
+                || !s.ends_with('。')
+                || s.contains(['\n', '\r', '\0', '？', '?'])
+                || s.contains("<!--")
+                || normalized(s) == normalized(&self.before)
+            {
+                return Err(
+                    "整段重写须为20至600字的新讲解，以句号结束，不含设问、标记或局部补丁".into(),
+                );
+            }
+            return binding_warning(&self.before, s).map_or(Ok(()), Err);
+        }
         if s.trim() != s
             || !(8..=160).contains(&s.chars().count())
             || !s.ends_with('。')
@@ -195,7 +215,8 @@ fn route_conflict(text: &str, owner: Option<&str>) -> Option<String> {
             .find_map(|s| compact.strip_prefix(s));
         if let Some(action) = subject {
             let action = action.trim_start_matches(['都', '各', '自', '会', '已', '先']);
-            if (action.starts_with("收到") || action.starts_with("接收"))
+            let action = action.strip_prefix("只是").unwrap_or(action).trim_start_matches('先');
+            if (action.starts_with("收到") || action.starts_with("接收") || action.starts_with("拿到"))
                 && (action.contains("地址") || action.contains("函数指针"))
             {
                 return Some(format!("请改写「{clause}」所在的原句。接收地址的是 {owner}，先收参数，再选分支。请明确结果返回给谁。"));
@@ -261,6 +282,7 @@ pub(super) async fn generate(
         |raw| {
             let response: Response = decode(raw).map_err(|_| "请输出 lead 和可选的 clarify")?;
             let lead = Lead {
+                blueprint: None,
                 before: before.into(),
                 text: response.lead.trim().into(),
                 clarify: response.clarify,
@@ -394,11 +416,13 @@ fn callback_recipient_precedes_route_selection() {
     let wrong = "入口传入参数。两条路径都收到了这个地址，区别只在于是否调用。";
     assert!(route_conflict(wrong, owner).unwrap().contains("dispatch"));
     assert!(route_conflict(wrong, None).is_none());
+    assert!(route_conflict("两条路径都只是先拿到这个地址，区别在最后一步。", owner).is_some());
     assert!(route_conflict("dispatch 则在必要时接手处理。", owner).is_some());
     for valid in [
         "dispatch 在必要时调用备用函数。",
         "dispatch 收到函数地址，必要时才调用它。",
         "两条路径都返回结果。",
+        "两条路径都拿到了分配结果。",
         "两个分支各自处理收到的地址。",
         "无论走哪个分支，dispatch 都已收到地址。",
     ] {
@@ -420,4 +444,117 @@ fn same_arguments_can_be_repeated_in_plain_chinese() {
     ] {
         assert!(repeated_lead(distinct, body, Some("dispatch")).is_none());
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WholeEdit {
+    opening: String,
+    explanation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BodyEdit {
+    explanation: String,
+}
+
+pub(super) async fn rewrite(
+    resolver: &crate::model_resolver::ModelResolver,
+    teacher: &str,
+    data: &Value,
+    roles: &BTreeMap<String, String>,
+    earlier: Option<Value>,
+    draft: Option<Value>,
+) -> Result<(Option<String>, Lead), String> {
+    use crate::code2book::author;
+    let page = &data["page"];
+    let before = page["sections"]["explanation"]
+        .as_str()
+        .ok_or("原讲解缺失")?;
+    let blueprint = author::Blueprint::new(
+        data["rubric"]["retell"].as_str().ok_or("缺少主问题")?,
+        page["sections"]["example_input"]
+            .as_str()
+            .unwrap_or_default(),
+        decision_owner(roles).is_some(),
+        None,
+        earlier,
+    );
+    let packet = json!({"blueprint":blueprint,"before":before,"roles":roles,"reader":page["question"],
+        "example_reason":page["sections"]["example_reason"],"example_result":page["sections"]["example_result"]});
+    let prompt=format!("{}\n你是整段中文编辑。只根据教学设计重写整个讲解，开场由另一位编辑负责。before 是待修改稿，roles 和示例用于核对角色、实参和返回方向。保留必要条件和代码名。不要逐句换词。先交代一次具体请求，再解释最容易读错的动作，最后写清调用者拿到什么。遇到函数指针时，交代它指向谁，若调用它，按材料写出调用表达式和实参。先写明哪个函数收到地址，再写它如何选择分支。不要把分支写成接收地址的主体。别猜测实际走了哪条路。只返回含 explanation 一个字段的 JSON 对象。explanation 为单行陈述句，20至600字，句号结尾。不要写标题、标记、练习或审稿意见。",author::GUIDE);
+    let validate = |explanation: String| {
+        let lead = Lead {
+            before: before.into(),
+            text: explanation.trim().into(),
+            blueprint: Some(blueprint.clone()),
+            clarify: None,
+            companion: None,
+            review: None,
+        };
+        lead.validate("introduction", data)?;
+        check_routes(&lead, roles)?;
+        for name in roles.keys() {
+            if !crate::learn_cite::contains_word(&lead.text, name) {
+                return Err(format!("保留函数名 {name}，写清它的动作"));
+            }
+        }
+        Ok(lead)
+    };
+    if let Some(value) = draft {
+        let edit: WholeEdit =
+            serde_json::from_value(value).map_err(|_| "整段试改只允许 opening 和 explanation")?;
+        return Ok((Some(edit.opening), validate(edit.explanation)?));
+    }
+    let (result, _) = checked_call(
+        resolver,
+        teacher,
+        ("book_whole_explanation", "整段中文编辑"),
+        &prompt,
+        &packet,
+        |raw| {
+            let edit: BodyEdit = decode(raw).map_err(|_| "只输出 explanation 字符串")?;
+            validate(edit.explanation)
+        },
+    )
+    .await?;
+    Ok((None, result))
+}
+
+#[test]
+fn whole_rewrite_replaces_only_the_explanation_and_refuses_mixed_patches() {
+    let data = json!({"page":{"sections":{"explanation":"旧讲解。"}}});
+    let text = "入口把请求交给处理函数。处理函数返回后，入口直接交回结果。";
+    let mut lead = Lead {
+        before: "旧讲解。".into(),
+        text: text.into(),
+        clarify: None,
+        companion: None,
+        review: None,
+        blueprint: Some(crate::code2book::author::Blueprint::new(
+            "请求怎么返回？",
+            "一次请求",
+            false,
+            None,
+            None,
+        )),
+    };
+    lead.validate("introduction", &data).unwrap();
+    assert_eq!(lead.full(), text);
+    assert!(lead
+        .validate(
+            "introduction",
+            &json!({"page":{"sections":{"explanation":"别人改过的讲解。"}}})
+        )
+        .is_err());
+    lead.clarify = Some(Clarification {
+        quote: "旧讲解".into(),
+        replacement: "新讲解".into(),
+    });
+    assert!(lead.validate("introduction", &data).is_err());
+    assert!(serde_json::from_value::<WholeEdit>(
+        json!({"opening":"哪个？","explanation":text,"blueprint":{}})
+    )
+    .is_err());
 }

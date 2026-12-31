@@ -321,6 +321,12 @@ pub(in crate::code2book) async fn repair(
 ) -> Result<Value, String> {
     let freeze = || current(cwd, id, ch, key, token);
     let verify = |plan: &Repair| -> Result<(), String> {
+        if let Some(earlier) = plan.lead.as_ref().and_then(|l|l.blueprint.as_ref()).and_then(|b|b.earlier.as_ref()) {
+            let book=crate::code2book::snapshot(cwd,id)?;
+            if !crate::code2book::recall::check_frozen(cwd,id,&book,key,&mut json!({"_reading_memory":earlier})) {
+                return Err("教学设计引用的前文已经变化，请重新试读".into());
+            }
+        }
         if let Some(origin) = &plan.origin {
             let (fresh, _) = source_inventory::repair_source(cwd, id, ch, key, &plan.item, None)?;
             if &fresh != origin {
@@ -383,7 +389,7 @@ pub(in crate::code2book) async fn repair(
         return Err("协同修订已整体验收，请确认后在人工稿中修改，或重新生成局部修订".into());
     }
     let mut iteration_basis = None;
-    let opening = matches!(step, "rephrase_opening" | "align_opening" | "pair_opening");
+    let opening = matches!(step, "rephrase_opening" | "align_opening" | "pair_opening" | "rewrite_explanation");
     let teaching = opening || step == "resolve_teaching";
     let mut plan = match step {
         "suggest" | "source" => {
@@ -478,7 +484,7 @@ pub(in crate::code2book) async fn repair(
             iteration_basis = Some(packet);
             plan
         }
-        "resolve_conflict" | "resolve_teaching" | "rephrase_opening" | "align_opening" | "pair_opening" => {
+        "resolve_conflict" | "resolve_teaching" | "rephrase_opening" | "align_opening" | "pair_opening" | "rewrite_explanation" => {
             if input.state["repair"]["existing"] == true {
                 return Err("已有人工稿，请手动合并".into());
             }
@@ -486,7 +492,11 @@ pub(in crate::code2book) async fn repair(
             verify(&plan)?;
             let (evidence, roles) = facts::packet_with_roles(cwd,id,ch,key,&plan)?;
             if opening {
-                rephrase::propose(resolver, teacher, model, &evidence, &input.data, roles, &mut plan, step, draft).await?;
+                let earlier = if step == "rewrite_explanation" {
+                    let book=crate::code2book::snapshot(cwd,id)?;
+                    crate::code2book::recall::writing(cwd,cwd,id,&book,key,None).await
+                } else {None};
+                rephrase::propose(resolver, teacher, model, &evidence, &input.data, roles, &mut plan, earlier, step, draft).await?;
             } else {
                 conflict::propose(
                     resolver, teacher, &evidence, &input.data["rubric"], &mut plan,
@@ -620,7 +630,7 @@ pub(in crate::code2book) async fn repair(
             }
         }
         if !issues.is_empty() {
-            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"body_before":candidate.lead.as_ref().map(|l|&l.before),"lead":candidate.lead.as_ref().map(|l|&l.text),"clarify":candidate.lead.as_ref().and_then(|l|l.clarify.as_ref()),"companion":candidate.lead.as_ref().and_then(|l|l.companion.as_ref()),"issues":issues,
+            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"blueprint":candidate.lead.as_ref().and_then(|l|l.blueprint.as_ref()),"body_before":candidate.lead.as_ref().map(|l|&l.before),"lead":candidate.lead.as_ref().map(|l|&l.text),"clarify":candidate.lead.as_ref().and_then(|l|l.clarify.as_ref()),"companion":candidate.lead.as_ref().and_then(|l|l.companion.as_ref()),"issues":issues,
                 "decisions":{"introduction":review.decision(),
                     "explanation":candidate.lead.as_ref().and_then(|l|l.review.as_ref()).map(|r|r.decision())}}));
         }

@@ -286,6 +286,24 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   btn("按目录主问题重写开场")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("下一处在哪？"));
   expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"align_opening",snapshot:"audited",teacher:"judge",model:"reader"});
+  const whole={saved:false,preview:"请求怎样返回？",body_before:"旧讲解。",lead:"整段候选讲解。",
+    blueprint:{goal:"请求怎样返回？",scene:"一次请求",reader:"基础编程",misconception:"误以为一定成功",
+      questions:["请求交给谁？","返回给谁？"],later:"缓存清理",earlier:[{key:"lesson-1",recap:"前文提过一次请求"}]},issues:[]};
+  request.mockResolvedValueOnce(whole);
+  btn("按教学设计重写整段")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("教学设计与问题链 · 2 步"));
+  expect(dialog.textContent).toContain("前文提过一次请求");
+  expect(dialog.textContent).not.toContain("选择关联原句");
+  const wholeBox=Array.from(dialog.querySelectorAll("textarea")).find(t=>t.value===whole.lead)!;
+  wholeBox.value="编辑修改后的完整讲解。";
+  wholeBox.dispatchEvent(new Event("input"));
+  request.mockRejectedValueOnce(new Error("整段审核未通过"));
+  btn("复测整段试改")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("整段审核未通过"));
+  const submission=request.mock.calls.at(-1)![2] as {step:string;draft:unknown};
+  expect(submission.step).toBe("rewrite_explanation");
+  expect(submission.draft).toEqual({opening:whole.preview,explanation:wholeBox.value});
+  expect(Array.from(dialog.querySelectorAll("textarea")).some(t=>t.value===wholeBox.value)).toBe(true);
   request.mockResolvedValueOnce({saved:false,preview:"还会去哪里找？",lead:"先从最近的位置取。",body_before:"入口开始查询。先找原位置。查那里。",
     decisions:{introduction:{arbitration:{model:"judge",rulings:{"还会去哪里找":{level:"answered",reason:"后文已解答。",field:"explanation",evidence:"后面会再查备用位置",retell:"下一次查备用位置"}}}},
       explanation:{arbitration_error:"缺少有效引文"}},clarify:{quote:"查那里",replacement:"查备用位置"},issues:[
